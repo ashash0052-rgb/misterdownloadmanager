@@ -1,0 +1,91 @@
+version: 2.1
+
+jobs:
+  build-arm64-apk:
+    docker:
+      - image: cimg/android:2025.06
+    resource_class: medium
+    environment:
+      CARGO_TERM_COLOR: always
+      NDK_VERSION: "28.2.13676358"
+      MDM_FFMPEG_DIR: /home/circleci/mdm-ffmpeg-android/arm64-v8a
+      JOBS: "2"
+    steps:
+      - checkout
+
+      - run:
+          name: Install build tools and Node.js 22
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y curl git make nasm meson ninja-build pkg-config zip python3 perl cmake clang
+            curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+            sudo apt-get install -y nodejs
+            node --version
+            test "$(node -p 'Number(process.versions.node.split(".")[0])')" -ge 20
+
+      - run:
+          name: Install Rust and Android ARM64 target
+          command: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo 'source "$HOME/.cargo/env"' >> "$BASH_ENV"
+            source "$HOME/.cargo/env"
+            rustup target add aarch64-linux-android
+            cargo install cargo-ndk --version 4.1.2 --locked
+
+      - run:
+          name: Install Android NDK
+          command: |
+            source "$HOME/.cargo/env"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            test -x "$SDKMANAGER"
+            yes | "$SDKMANAGER" --licenses >/dev/null
+            "$SDKMANAGER" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$BASH_ENV"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$BASH_ENV"
+
+      - restore_cache:
+          keys:
+            - mdm-ffmpeg-arm64-v1-{{ checksum "tools/ffmpeg/build.sh" }}-{{ checksum "tools/ffmpeg/components.txt" }}
+            - mdm-ffmpeg-arm64-v1-
+
+      - run:
+          name: Build MDM FFmpeg for ARM64
+          command: |
+            source "$HOME/.cargo/env"
+            mkdir -p "$MDM_FFMPEG_DIR"
+            if ! compgen -G "$MDM_FFMPEG_DIR/mdm-ffmpeg-*-android-arm64-v8a.zip" >/dev/null; then
+              ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION" \
+                WORK="/tmp/mdm-ffmpeg-build-arm64" JOBS="$JOBS" \
+                bash tools/ffmpeg/build.sh android-arm64-v8a "$MDM_FFMPEG_DIR"
+            fi
+            ls -lh "$MDM_FFMPEG_DIR"
+
+      - save_cache:
+          key: mdm-ffmpeg-arm64-v1-{{ checksum "tools/ffmpeg/build.sh" }}-{{ checksum "tools/ffmpeg/components.txt" }}
+          paths:
+            - /home/circleci/mdm-ffmpeg-android/arm64-v8a
+
+      - run:
+          name: Build installable ARM64 debug APK
+          command: |
+            source "$HOME/.cargo/env"
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+            export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK_VERSION"
+            export MDM_ANDROID_FFMPEG="$MDM_FFMPEG_DIR"
+            node tools/android/build-android.mjs dev \
+              --edition full \
+              --abi arm64-v8a \
+              --cargo-profile android-dev \
+              --out /tmp/mdm-apk \
+              -- --max-workers=2
+            mkdir -p /tmp/mdm-apk
+            ls -lh /tmp/mdm-apk/*.apk
+
+      - store_artifacts:
+          path: /tmp/mdm-apk
+          destination: android-arm64-apk
+
+workflows:
+  build:
+    jobs:
+      - build-arm64-apk
